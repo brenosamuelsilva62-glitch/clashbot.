@@ -1,0 +1,565 @@
+name: Build Clash Bot APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Criar o projeto Android
+        run: |
+          set -e
+          mkdir -p app
+          cat > app/build.gradle.kts << 'CLASHBOT_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.clashbot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.clashbot"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'CLASHBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Clash Bot"
+                  android:icon="@android:drawable/ic_media_play"
+                  android:allowBackup="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="true"
+                      android:label="Clash Bot"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          CLASHBOT_EOF
+          mkdir -p app/src/main/java/com/clashbot
+          cat > app/src/main/java/com/clashbot/BotService.kt << 'CLASHBOT_EOF'
+          package com.clashbot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Path
+          import android.graphics.PixelFormat
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.TextView
+          import android.widget.Toast
+          import kotlin.random.Random
+
+          class BotService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: BotService? = null
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var running = false
+              private var looping = false
+              private var lastMenuTap = 0L
+              private var wm: WindowManager? = null
+              private var btn: TextView? = null
+
+              override fun onServiceConnected() {
+                  instance = this
+                  showButton()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  running = false
+                  instance = null
+                  try {
+                      btn?.let { wm?.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  return super.onUnbind(intent)
+              }
+
+              private fun f(k: String): Float = Cfg.get(this, k)
+
+              private fun toast(s: String) {
+                  handler.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+              }
+
+              // ---------- botao flutuante ----------
+              private fun showButton() {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val t = TextView(this)
+                  t.text = "LIGAR BOT"
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 14f
+                  t.setPadding(24, 16, 24, 16)
+                  t.setBackgroundColor(Color.argb(210, 200, 40, 40))
+                  t.setOnClickListener { toggle() }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = 0
+                  lp.y = 120
+                  wm?.addView(t, lp)
+                  btn = t
+              }
+
+              private fun toggle() {
+                  if (running) {
+                      running = false
+                      btn?.text = "LIGAR BOT"
+                      btn?.setBackgroundColor(Color.argb(210, 200, 40, 40))
+                  } else {
+                      running = true
+                      btn?.text = "PARAR BOT"
+                      btn?.setBackgroundColor(Color.argb(210, 30, 150, 60))
+                      if (!looping) loop()
+                  }
+              }
+
+              // ---------- captura ----------
+              private fun shot(cb: (Bitmap?) -> Unit) {
+                  takeScreenshot(
+                      Display.DEFAULT_DISPLAY,
+                      mainExecutor,
+                      object : AccessibilityService.TakeScreenshotCallback {
+                          override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                              val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                              val bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                              hw?.recycle()
+                              r.hardwareBuffer.close()
+                              cb(bmp)
+                          }
+
+                          override fun onFailure(errorCode: Int) {
+                              cb(null)
+                          }
+                      }
+                  )
+              }
+
+              // ---------- loop principal ----------
+              private fun loop() {
+                  if (!running) {
+                      looping = false
+                      return
+                  }
+                  looping = true
+                  shot { bmp ->
+                      var delay = 1000L
+                      if (bmp != null && running) {
+                          delay = act(bmp)
+                      }
+                      bmp?.recycle()
+                      handler.postDelayed({ loop() }, delay)
+                  }
+              }
+
+              private fun readElixir(b: Bitmap): Pair<Float, Float> {
+                  val w = b.width
+                  val h = b.height
+                  val y = (f("elixirY") * h).toInt().coerceIn(0, h - 1)
+                  val x1 = (f("elixirX1") * w).toInt().coerceIn(0, w - 1)
+                  val x2 = (f("elixirX2") * w).toInt().coerceIn(x1 + 1, w)
+                  val hsv = FloatArray(3)
+                  var hits = 0
+                  var total = 0
+                  var x = x1
+                  while (x < x2) {
+                      Color.colorToHSV(b.getPixel(x, y), hsv)
+                      total++
+                      if (hsv[0] in 270f..335f && hsv[1] > 0.40f && hsv[2] > 0.50f) hits++
+                      x += 3
+                  }
+                  val frac = if (total == 0) 0f else hits.toFloat() / total
+                  return Pair(frac * 10f, frac)
+              }
+
+              private fun act(b: Bitmap): Long {
+                  val w = b.width.toFloat()
+                  val h = b.height.toFloat()
+                  val (elixir, frac) = readElixir(b)
+                  if (frac > 0.04f) {
+                      // em batalha
+                      if (elixir >= f("minElixir")) {
+                          val slot = Random.nextInt(4)
+                          val cx = f("cardX1") + (f("cardX4") - f("cardX1")) * slot / 3f
+                          val tx = 0.2f + Random.nextFloat() * 0.6f
+                          val ty = f("dropTop") + Random.nextFloat() * (f("dropBottom") - f("dropTop"))
+                          swipe(cx * w, f("cardY") * h, tx * w, ty * h)
+                          return 900L + Random.nextLong(700L)
+                      }
+                      return 400L
+                  }
+                  // menu / fim de partida
+                  val now = System.currentTimeMillis()
+                  if (now - lastMenuTap > 4000L) {
+                      lastMenuTap = now
+                      tapLater(0.5f * w, f("okY") * h, 0L)
+                      tapLater(0.5f * w, f("okY") * h, 800L)
+                      tapLater(0.5f * w, f("battleY") * h, 1600L)
+                  }
+                  return 1500L
+              }
+
+              // ---------- gestos ----------
+              private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float) {
+                  val p = Path()
+                  p.moveTo(x1, y1)
+                  p.lineTo(x2, y2)
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0L, 180L))
+                      .build()
+                  dispatchGesture(g, null, null)
+              }
+
+              private fun tapLater(x: Float, y: Float, delay: Long) {
+                  handler.postDelayed({
+                      val p = Path()
+                      p.moveTo(x, y)
+                      val g = GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(p, 0L, 60L))
+                          .build()
+                      dispatchGesture(g, null, null)
+                  }, delay)
+              }
+
+              // ---------- calibracao ----------
+              fun calibrate() {
+                  shot { bmp ->
+                      if (bmp == null) {
+                          toast("Falha ao capturar a tela")
+                          return@shot
+                      }
+                      val m = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                      val c = Canvas(m)
+                      val w = m.width.toFloat()
+                      val h = m.height.toFloat()
+                      val p = Paint()
+                      p.style = Paint.Style.STROKE
+                      p.strokeWidth = 6f
+                      p.textSize = 34f
+
+                      // grade a cada 10% com rotulos
+                      p.color = Color.argb(160, 255, 255, 255)
+                      p.strokeWidth = 2f
+                      for (i in 1..9) {
+                          val v = i / 10f
+                          c.drawLine(0f, v * h, w, v * h, p)
+                          c.drawLine(v * w, 0f, v * w, h, p)
+                          p.style = Paint.Style.FILL
+                          c.drawText("$v", 6f, v * h - 4f, p)
+                          c.drawText("$v", v * w + 4f, 36f, p)
+                          p.style = Paint.Style.STROKE
+                      }
+
+                      p.strokeWidth = 6f
+                      p.color = Color.GREEN
+                      for (i in 0..3) {
+                          val cx = f("cardX1") + (f("cardX4") - f("cardX1")) * i / 3f
+                          c.drawCircle(cx * w, f("cardY") * h, 30f, p)
+                      }
+                      p.color = Color.RED
+                      c.drawRect(f("elixirX1") * w, f("elixirY") * h - 8f, f("elixirX2") * w, f("elixirY") * h + 8f, p)
+                      p.color = Color.BLUE
+                      c.drawRect(0.2f * w, f("dropTop") * h, 0.8f * w, f("dropBottom") * h, p)
+                      p.color = Color.YELLOW
+                      c.drawCircle(0.5f * w, f("battleY") * h, 30f, p)
+                      p.color = Color.CYAN
+                      c.drawCircle(0.5f * w, f("okY") * h, 30f, p)
+
+                      val (e, fr) = readElixir(bmp)
+                      save(m, "elixir lido: $e (fracao $fr)")
+                  }
+              }
+
+              private fun save(m: Bitmap, info: String) {
+                  try {
+                      val v = ContentValues()
+                      v.put(MediaStore.Images.Media.DISPLAY_NAME, "calibracao_" + System.currentTimeMillis() + ".png")
+                      v.put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                      v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ClashBot")
+                      val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
+                      if (uri != null) {
+                          contentResolver.openOutputStream(uri)?.use { m.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                          toast("Foto salva na Galeria (pasta ClashBot). $info")
+                      } else {
+                          toast("Nao consegui salvar a foto")
+                      }
+                  } catch (e: Exception) {
+                      toast("Erro ao salvar: " + e.message)
+                  }
+              }
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main/java/com/clashbot
+          cat > app/src/main/java/com/clashbot/Cfg.kt << 'CLASHBOT_EOF'
+          package com.clashbot
+
+          import android.content.Context
+
+          object Cfg {
+              val defaults = linkedMapOf(
+                  "cardX1" to 0.32f,
+                  "cardX4" to 0.85f,
+                  "cardY" to 0.90f,
+                  "elixirX1" to 0.24f,
+                  "elixirX2" to 0.97f,
+                  "elixirY" to 0.965f,
+                  "dropTop" to 0.58f,
+                  "dropBottom" to 0.72f,
+                  "battleY" to 0.80f,
+                  "okY" to 0.93f,
+                  "minElixir" to 6f
+              )
+
+              val labels = mapOf(
+                  "cardX1" to "Carta 1: posicao X (0 a 1)",
+                  "cardX4" to "Carta 4: posicao X",
+                  "cardY" to "Cartas: posicao Y",
+                  "elixirX1" to "Barra de elixir: inicio X",
+                  "elixirX2" to "Barra de elixir: fim X",
+                  "elixirY" to "Barra de elixir: posicao Y",
+                  "dropTop" to "Zona de jogada: topo Y",
+                  "dropBottom" to "Zona de jogada: base Y",
+                  "battleY" to "Botao Batalha: posicao Y",
+                  "okY" to "Botao OK/continuar: posicao Y",
+                  "minElixir" to "Elixir minimo para jogar (1 a 10)"
+              )
+
+              fun get(c: Context, k: String): Float =
+                  c.getSharedPreferences("cfg", Context.MODE_PRIVATE).getFloat(k, defaults[k] ?: 0f)
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main/java/com/clashbot
+          cat > app/src/main/java/com/clashbot/MainActivity.kt << 'CLASHBOT_EOF'
+          package com.clashbot
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private val edits = LinkedHashMap<String, EditText>()
+              private lateinit var status: TextView
+
+              private fun label(s: String): TextView {
+                  val t = TextView(this)
+                  t.text = s
+                  t.textSize = 15f
+                  t.setPadding(0, 16, 0, 8)
+                  return t
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(40, 60, 40, 60)
+
+                  val title = label("CLASH BOT")
+                  title.textSize = 24f
+                  root.addView(title)
+
+                  root.addView(
+                      label(
+                          "Como usar:\n" +
+                              "1) Ative o Clash Bot na Acessibilidade (botao abaixo).\n" +
+                              "   Se o Android bloquear: Configuracoes > Apps > Clash Bot > menu de 3 pontos > Permitir configuracoes restritas.\n" +
+                              "2) Toque em Calibrar, abra o Clash Royale numa partida e espere. Uma foto com marcas vai para a Galeria (pasta ClashBot).\n" +
+                              "3) Ajuste os numeros abaixo ate as marcas ficarem no lugar certo.\n" +
+                              "4) No jogo, toque no botao vermelho LIGAR BOT que fica no canto da tela."
+                      )
+                  )
+
+                  status = label("")
+                  root.addView(status)
+
+                  val b1 = Button(this)
+                  b1.text = "1) Abrir Acessibilidade"
+                  b1.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  root.addView(b1)
+
+                  val b2 = Button(this)
+                  b2.text = "2) Calibrar (foto em 8 segundos)"
+                  b2.setOnClickListener {
+                      save()
+                      val s = BotService.instance
+                      if (s == null) {
+                          Toast.makeText(this, "Ative o Clash Bot na Acessibilidade primeiro", Toast.LENGTH_LONG).show()
+                      } else {
+                          Toast.makeText(this, "Abra o Clash Royale numa partida. Foto em 8s...", Toast.LENGTH_LONG).show()
+                          Handler(Looper.getMainLooper()).postDelayed({ BotService.instance?.calibrate() }, 8000L)
+                      }
+                  }
+                  root.addView(b2)
+
+                  for ((k, _) in Cfg.defaults) {
+                      root.addView(label(Cfg.labels[k] ?: k))
+                      val e = EditText(this)
+                      e.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                      e.setText(Cfg.get(this, k).toString())
+                      edits[k] = e
+                      root.addView(e)
+                  }
+
+                  val b3 = Button(this)
+                  b3.text = "Salvar valores"
+                  b3.setOnClickListener {
+                      save()
+                      Toast.makeText(this, "Salvo", Toast.LENGTH_SHORT).show()
+                  }
+                  root.addView(b3)
+
+                  val sv = ScrollView(this)
+                  sv.addView(root)
+                  setContentView(sv)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  status.text = if (BotService.instance != null) "Status: servico ATIVO" else "Status: servico desligado"
+              }
+
+              private fun save() {
+                  val ed = getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
+                  for ((k, e) in edits) {
+                      val v = e.text.toString().replace(',', '.').toFloatOrNull()
+                      if (v != null) ed.putFloat(k, v)
+                  }
+                  ed.apply()
+              }
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml << 'CLASHBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_desc">Permite que o Clash Bot veja a tela e toque nela para jogar sozinho.</string>
+          </resources>
+          CLASHBOT_EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml << 'CLASHBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          CLASHBOT_EOF
+          cat > build.gradle.kts << 'CLASHBOT_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          CLASHBOT_EOF
+          cat > settings.gradle.kts << 'CLASHBOT_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ClashBot"
+          include(":app")
+          CLASHBOT_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.9
+
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publicar o APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: Clash Bot APK ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
