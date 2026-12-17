@@ -1,0 +1,805 @@
+name: Build Clash Coach v3
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Criar o projeto Android
+        run: |
+          set -e
+          mkdir -p app
+          cat > app/build.gradle.kts << 'CLASHBOT_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.clashbot"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.clashbot"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml << 'CLASHBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Clash Bot"
+                  android:icon="@android:drawable/ic_media_play"
+                  android:allowBackup="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BotService"
+                      android:exported="true"
+                      android:label="Clash Bot"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          CLASHBOT_EOF
+          mkdir -p app/src/main/java/com/clashbot
+          cat > app/src/main/java/com/clashbot/BotService.kt << 'CLASHBOT_EOF'
+          package com.clashbot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.PixelFormat
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.view.Display
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class BotService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: BotService? = null
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var running = false
+              private var looping = false
+              private var wm: WindowManager? = null
+              private var btn: TextView? = null
+              private var tipView: TextView? = null
+
+              override fun onServiceConnected() {
+                  instance = this
+                  showViews()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  running = false
+                  instance = null
+                  try {
+                      btn?.let { wm?.removeView(it) }
+                      tipView?.let { wm?.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  return super.onUnbind(intent)
+              }
+
+              private fun f(k: String): Float = Cfg.get(this, k)
+
+              private fun toast(s: String) {
+                  handler.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
+              }
+
+              // ---------- janelas flutuantes ----------
+              private fun showViews() {
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+
+                  val t = TextView(this)
+                  t.text = "LIGAR COACH"
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 14f
+                  t.setPadding(24, 16, 24, 16)
+                  t.setBackgroundColor(Color.argb(210, 200, 40, 40))
+                  t.setOnClickListener { toggle() }
+                  t.setOnLongClickListener {
+                      handler.postDelayed({ calibrate() }, 300L)
+                      true
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = 0
+                  lp.y = 120
+                  wm?.addView(t, lp)
+                  btn = t
+
+                  val tv = TextView(this)
+                  tv.text = ""
+                  tv.setTextColor(Color.WHITE)
+                  tv.textSize = 16f
+                  tv.setPadding(24, 14, 24, 14)
+                  tv.setBackgroundColor(Color.argb(200, 0, 0, 0))
+                  tv.visibility = android.view.View.GONE
+                  val lp2 = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp2.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  lp2.x = 0
+                  lp2.y = 40
+                  wm?.addView(tv, lp2)
+                  tipView = tv
+              }
+
+              private fun toggle() {
+                  if (running) {
+                      running = false
+                      btn?.text = "LIGAR COACH"
+                      btn?.setBackgroundColor(Color.argb(210, 200, 40, 40))
+                      tipView?.visibility = android.view.View.GONE
+                  } else {
+                      running = true
+                      btn?.text = "PARAR COACH"
+                      btn?.setBackgroundColor(Color.argb(210, 30, 150, 60))
+                      tipView?.visibility = android.view.View.VISIBLE
+                      if (!looping) loop()
+                  }
+              }
+
+              // ---------- captura ----------
+              private fun shot(cb: (Bitmap?) -> Unit) {
+                  takeScreenshot(
+                      Display.DEFAULT_DISPLAY,
+                      mainExecutor,
+                      object : AccessibilityService.TakeScreenshotCallback {
+                          override fun onSuccess(r: AccessibilityService.ScreenshotResult) {
+                              val hw = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)
+                              val bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                              hw?.recycle()
+                              r.hardwareBuffer.close()
+                              cb(bmp)
+                          }
+
+                          override fun onFailure(errorCode: Int) {
+                              cb(null)
+                          }
+                      }
+                  )
+              }
+
+              private fun loop() {
+                  if (!running) {
+                      looping = false
+                      return
+                  }
+                  looping = true
+                  shot { bmp ->
+                      if (bmp != null && running) {
+                          tipView?.text = coach(bmp)
+                      }
+                      bmp?.recycle()
+                      handler.postDelayed({ loop() }, 700L)
+                  }
+              }
+
+              // ---------- leitura da tela ----------
+              // retorna -1 se nao esta em batalha; senao elixir de 0 a 10
+              private fun readElixir(b: Bitmap): Float {
+                  val w = b.width
+                  val h = b.height
+                  val xs = (0.19f * w).toInt().coerceIn(0, w - 3)
+                  val x1 = (f("elixirX1") * w).toInt().coerceIn(xs, w - 2)
+                  val x2 = (f("elixirX2") * w).toInt().coerceIn(x1 + 2, w)
+                  val y = (f("elixirY") * h).toInt().coerceIn(4, h - 5)
+                  val n = x2 - xs
+                  val row = IntArray(n)
+                  b.getPixels(row, 0, n, xs, y, n, 1)
+                  val hsv = FloatArray(3)
+                  var last = -1
+                  for (i in 0 until n) {
+                      Color.colorToHSV(row[i], hsv)
+                      if (hsv[0] >= 285f && hsv[0] <= 335f && hsv[1] > 0.35f && hsv[2] > 0.65f) last = i
+                  }
+                  if (last < 0) return -1f
+                  val pos = xs + last
+                  if (pos <= x1) return 0f
+                  return ((pos - x1 + 1).toFloat() / (x2 - x1).toFloat() * 10f).coerceIn(0f, 10f)
+              }
+
+              private fun readCost(b: Bitmap, cx: Int, cy: Int): Int {
+                  val s = 70
+                  val x0 = (cx - 35).coerceIn(0, b.width - s)
+                  val y0 = (cy - 35).coerceIn(0, b.height - s)
+                  val px = IntArray(s * s)
+                  b.getPixels(px, 0, s, x0, y0, s, s)
+                  val mw = BooleanArray(s * s)
+                  val wh = BooleanArray(s * s)
+                  val hsv = FloatArray(3)
+                  for (i in 0 until s * s) {
+                      val c = px[i]
+                      val white = minOf(Color.red(c), Color.green(c), Color.blue(c)) > 190
+                      wh[i] = white
+                      Color.colorToHSV(c, hsv)
+                      val mag = hsv[0] >= 280f && hsv[0] <= 335f && hsv[1] > 0.45f && hsv[2] > 0.45f
+                      mw[i] = white || mag
+                  }
+                  val ncx = cx - x0
+                  val ncy = cy - y0
+                  // acha o centro da gota de custo
+                  var bestScore = -1
+                  var bx = ncx
+                  var by = ncy
+                  var dx = -12
+                  while (dx <= 12) {
+                      var dy = -12
+                      while (dy <= 12) {
+                          var score = 0
+                          for (oy in -15..15) {
+                              for (ox in -15..15) {
+                                  if (ox * ox + oy * oy <= 225) {
+                                      val xx = ncx + dx + ox
+                                      val yy = ncy + dy + oy
+                                      if (xx in 0 until s && yy in 0 until s && mw[yy * s + xx]) score++
+                                  }
+                              }
+                          }
+                          if (score > bestScore) {
+                              bestScore = score
+                              bx = ncx + dx
+                              by = ncy + dy
+                          }
+                          dy += 2
+                      }
+                      dx += 2
+                  }
+                  // pixels brancos do numero dentro de um disco de raio 14
+                  val r = 14
+                  val n = 2 * r + 1
+                  val m = BooleanArray(n * n)
+                  for (yy in 0 until n) {
+                      for (xx in 0 until n) {
+                          val ox = xx - r
+                          val oy = yy - r
+                          val sx = bx + ox
+                          val sy = by + oy
+                          if (ox * ox + oy * oy <= r * r && sx in 0 until s && sy in 0 until s) {
+                              m[yy * n + xx] = wh[sy * s + sx]
+                          }
+                      }
+                  }
+                  // maior componente conexa
+                  val lab = IntArray(n * n)
+                  val stack = IntArray(n * n)
+                  var cur = 0
+                  var best = 0
+                  var bestLab = 0
+                  for (i in 0 until n * n) {
+                      if (m[i] && lab[i] == 0) {
+                          cur++
+                          var sp = 0
+                          stack[sp++] = i
+                          lab[i] = cur
+                          var cnt = 0
+                          while (sp > 0) {
+                              val p = stack[--sp]
+                              cnt++
+                              val pxx = p % n
+                              val pyy = p / n
+                              for (ddy in -1..1) {
+                                  for (ddx in -1..1) {
+                                      val qx = pxx + ddx
+                                      val qy = pyy + ddy
+                                      if (qx in 0 until n && qy in 0 until n) {
+                                          val q = qy * n + qx
+                                          if (m[q] && lab[q] == 0) {
+                                              lab[q] = cur
+                                              stack[sp++] = q
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                          if (cnt > best) {
+                              best = cnt
+                              bestLab = cur
+                          }
+                      }
+                  }
+                  if (best < 20) return -1
+                  var minX = n
+                  var minY = n
+                  var maxX = -1
+                  var maxY = -1
+                  for (i in 0 until n * n) {
+                      if (lab[i] == bestLab) {
+                          val xx = i % n
+                          val yy = i / n
+                          if (xx < minX) minX = xx
+                          if (xx > maxX) maxX = xx
+                          if (yy < minY) minY = yy
+                          if (yy > maxY) maxY = yy
+                      }
+                  }
+                  val bw = maxX - minX + 1
+                  val bh = maxY - minY + 1
+                  val out = BooleanArray(140)
+                  for (j in 0 until 14) {
+                      val sy0 = j * bh / 14
+                      val sy1 = maxOf((j + 1) * bh / 14, sy0 + 1)
+                      for (i in 0 until 10) {
+                          val sx0 = i * bw / 10
+                          val sx1 = maxOf((i + 1) * bw / 10, sx0 + 1)
+                          var on = 0
+                          var tot = 0
+                          for (yy in sy0 until minOf(sy1, bh)) {
+                              for (xx in sx0 until minOf(sx1, bw)) {
+                                  tot++
+                                  if (lab[(minY + yy) * n + (minX + xx)] == bestLab) on++
+                              }
+                          }
+                          out[j * 10 + i] = tot > 0 && on.toFloat() / tot.toFloat() > 0.4f
+                      }
+                  }
+                  // compara com os modelos
+                  var bestCost = -1
+                  var bestIou = 0.45f
+                  for ((cost, t) in Digits.T) {
+                      var inter = 0
+                      var uni = 0
+                      for (k in 0 until 140) {
+                          val a = out[k]
+                          val c = t[k] == '1'
+                          if (a && c) inter++
+                          if (a || c) uni++
+                      }
+                      val iou = if (uni == 0) 0f else inter.toFloat() / uni.toFloat()
+                      if (iou > bestIou) {
+                          bestIou = iou
+                          bestCost = cost
+                      }
+                  }
+                  return bestCost
+              }
+
+              // acha a barra de vida vermelha de inimigos na sua metade; retorna [x, y] em fracao ou null
+              private fun findThreat(b: Bitmap): FloatArray? {
+                  val w = b.width
+                  val h = b.height
+                  val y0 = (0.40f * h).toInt()
+                  val y1 = (0.70f * h).toInt()
+                  val x0 = (0.04f * w).toInt()
+                  val x1 = (0.96f * w).toInt()
+                  val n = x1 - x0
+                  val row = IntArray(n)
+                  val hsv = FloatArray(3)
+                  val minRun = (0.035f * w).toInt()
+                  val maxRun = (0.16f * w).toInt()
+                  var bestY = -1
+                  var bestX = 0
+                  var y = y0
+                  while (y < y1) {
+                      b.getPixels(row, 0, n, x0, y, n, 1)
+                      var run = 0
+                      var start = 0
+                      for (i in 0..n) {
+                          var red = false
+                          if (i < n) {
+                              Color.colorToHSV(row[i], hsv)
+                              red = (hsv[0] >= 335f || hsv[0] <= 12f) && hsv[1] > 0.55f && hsv[2] > 0.65f
+                          }
+                          if (red) {
+                              if (run == 0) start = i
+                              run++
+                          } else {
+                              if (run in minRun..maxRun && y > bestY) {
+                                  bestY = y
+                                  bestX = x0 + start + run / 2
+                              }
+                              run = 0
+                          }
+                      }
+                      y += 3
+                  }
+                  if (bestY < 0) return null
+                  return floatArrayOf(bestX.toFloat() / w, bestY.toFloat() / h + 0.035f)
+              }
+
+              private fun readHand(b: Bitmap): IntArray {
+                  val w = b.width
+                  val h = b.height
+                  val res = IntArray(4)
+                  for (i in 0..3) {
+                      val fx = f("cardX1") + (f("cardX4") - f("cardX1")) * i / 3f
+                      res[i] = readCost(b, (fx * w).toInt(), (f("dropY") * h).toInt())
+                  }
+                  return res
+              }
+
+              // ---------- o coach ----------
+              private fun nome(c: Int): String = when (c) {
+                  7 -> "P.E.K.K.A. ou Mega Cavaleiro"
+                  5 -> "Bruxa"
+                  4 -> "carta de custo 4 (Tesla, Gelo ou a dourada)"
+                  3 -> "Flechas"
+                  2 -> "Tronco"
+                  else -> "carta"
+              }
+
+              private var laneFlip = false
+
+              private fun coach(b: Bitmap): String {
+                  val e = readElixir(b)
+                  if (e < 0f) return "Aguardando partida..."
+                  val costs = readHand(b)
+                  val threat = findThreat(b)
+                  val cartas = costs.joinToString(" ") { if (it < 0) "?" else it.toString() }
+                  val head = "Elixir ${"%.1f".format(e)} | Mao: $cartas\n"
+
+                  fun tem(c: Int): Boolean = costs.contains(c) && e >= c
+
+                  if (threat != null) {
+                      val lado = if (threat[0] < 0.4f) "ESQUERDA" else if (threat[0] > 0.6f) "DIREITA" else "CENTRO"
+                      val perto = threat[1] > 0.56f
+                      val dica: String = if (tem(7)) {
+                          "Inimigo na $lado${if (perto) ", perto da torre" else ""}. Jogue ${nome(7)} no lado $lado, perto da ponte."
+                      } else if (tem(4)) {
+                          "Inimigo na $lado. Jogue a ${nome(4)}: Tesla no centro, ou Gelo se forem varias tropas."
+                      } else if (tem(5)) {
+                          "Inimigo na $lado. Jogue a ${nome(5)} atras da torre, no lado $lado."
+                      } else if (tem(3) || tem(2)) {
+                          "Inimigo na $lado. Use Flechas ou Tronco se forem tropas pequenas."
+                      } else {
+                          "Inimigo na $lado. Falta elixir: deixe as torres atacarem e junte elixir."
+                      }
+                      return head + "DEFENDA: " + dica
+                  }
+                  if (e >= 9.5f) return head + "Elixir cheio! Jogue uma carta agora para nao desperdicar."
+                  if (e >= 8f && costs.contains(7)) {
+                      laneFlip = !laneFlip
+                      val lado = if (laneFlip) "ESQUERDO" else "DIREITO"
+                      return head + "ATAQUE: jogue ${nome(7)} atras da ponte, lado $lado, e apoie com a Bruxa."
+                  }
+                  return head + "Sem ameaca. Junte elixir, nao jogue sem necessidade."
+              }
+
+              // ---------- calibracao ----------
+              fun calibrate() {
+                  shot { bmp ->
+                      if (bmp == null) {
+                          toast("Falha ao capturar a tela")
+                          return@shot
+                      }
+                      val e = readElixir(bmp)
+                      val costs = readHand(bmp)
+                      val th = findThreat(bmp)
+                      val m = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                      val c = Canvas(m)
+                      val w = m.width.toFloat()
+                      val h = m.height.toFloat()
+                      val p = Paint()
+                      p.style = Paint.Style.STROKE
+                      p.textSize = 34f
+                      p.strokeWidth = 2f
+                      p.color = Color.argb(160, 255, 255, 255)
+                      for (i in 1..9) {
+                          val v = i / 10f
+                          c.drawLine(0f, v * h, w, v * h, p)
+                          c.drawLine(v * w, 0f, v * w, h, p)
+                          p.style = Paint.Style.FILL
+                          c.drawText("$v", 6f, v * h - 4f, p)
+                          c.drawText("$v", v * w + 4f, 36f, p)
+                          p.style = Paint.Style.STROKE
+                      }
+                      p.strokeWidth = 6f
+                      for (i in 0..3) {
+                          val cx = f("cardX1") + (f("cardX4") - f("cardX1")) * i / 3f
+                          p.color = Color.GREEN
+                          c.drawCircle(cx * w, f("cardY") * h, 30f, p)
+                          p.color = Color.YELLOW
+                          c.drawCircle(cx * w, f("dropY") * h, 24f, p)
+                      }
+                      p.color = Color.RED
+                      c.drawRect(f("elixirX1") * w, f("elixirY") * h - 8f, f("elixirX2") * w, f("elixirY") * h + 8f, p)
+                      p.color = Color.BLUE
+                      c.drawRect(0.04f * w, 0.40f * h, 0.96f * w, 0.70f * h, p)
+                      if (th != null) {
+                          p.color = Color.CYAN
+                          c.drawCircle(th[0] * w, th[1] * h, 40f, p)
+                      }
+                      val info = "elixir lido: ${"%.1f".format(e)} | custos lidos: ${costs.joinToString(",")} | inimigo: ${if (th == null) "nao" else "sim"}"
+                      save(m, info)
+                  }
+              }
+
+              private fun save(m: Bitmap, info: String) {
+                  try {
+                      val v = ContentValues()
+                      v.put(MediaStore.Images.Media.DISPLAY_NAME, "coach_" + System.currentTimeMillis() + ".png")
+                      v.put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                      v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/ClashBot")
+                      val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v)
+                      if (uri != null) {
+                          contentResolver.openOutputStream(uri)?.use { m.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                          toast("Foto salva na Galeria (pasta ClashBot). $info")
+                      } else {
+                          toast("Nao consegui salvar a foto")
+                      }
+                  } catch (e: Exception) {
+                      toast("Erro ao salvar: " + e.message)
+                  }
+              }
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main/java/com/clashbot
+          cat > app/src/main/java/com/clashbot/Cfg.kt << 'CLASHBOT_EOF'
+          package com.clashbot
+
+          import android.content.Context
+
+          object Cfg {
+              val defaults = linkedMapOf(
+                  "cardX1" to 0.31f,
+                  "cardX4" to 0.87f,
+                  "cardY" to 0.90f,
+                  "dropY" to 0.948f,
+                  "elixirX1" to 0.23f,
+                  "elixirX2" to 0.965f,
+                  "elixirY" to 0.98f
+              )
+
+              val labels = mapOf(
+                  "cardX1" to "Carta 1: posicao X (0 a 1)",
+                  "cardX4" to "Carta 4: posicao X",
+                  "cardY" to "Cartas: posicao Y",
+                  "dropY" to "Gota de custo (numero de elixir): posicao Y",
+                  "elixirX1" to "Barra de elixir: inicio X",
+                  "elixirX2" to "Barra de elixir: fim X",
+                  "elixirY" to "Barra de elixir: posicao Y"
+              )
+
+              fun get(c: Context, k: String): Float =
+                  c.getSharedPreferences("cfg", Context.MODE_PRIVATE).getFloat(k, defaults[k] ?: 0f)
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main/java/com/clashbot
+          cat > app/src/main/java/com/clashbot/Digits.kt << 'CLASHBOT_EOF'
+          package com.clashbot
+
+          object Digits {
+              // modelos 10x14 dos numeros de custo (2,3,4,5,7), linha a linha
+              val T = mapOf(
+                  2 to "00111111100111111111011111111100000011110000001111000001111100011111110001111110111111100011111000001111000000111111111011111111111111111110",
+                  3 to "00001000000111111110011111111100000011110000001111000001111000011111000001111111000001111100000011110000001111000111111111111111110111111110",
+                  4 to "00001111000001111110000111111000011111110011101110011100111001110011100111001110111111111111111111111111111111001001111000000011100000001110",
+                  5 to "01111111000111111111011111111111111000001111000000111110000011111111110111111111000001111100000011110000001111000111111101111111110111111110",
+                  7 to "01111111001111111110111111111100000111110000011111000011111000001111100000111100000111110000011110000001111000001111000001111100000111100000"
+              )
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main/java/com/clashbot
+          cat > app/src/main/java/com/clashbot/MainActivity.kt << 'CLASHBOT_EOF'
+          package com.clashbot
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private val edits = LinkedHashMap<String, EditText>()
+              private lateinit var status: TextView
+
+              private fun label(s: String): TextView {
+                  val t = TextView(this)
+                  t.text = s
+                  t.textSize = 15f
+                  t.setPadding(0, 16, 0, 8)
+                  return t
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(40, 60, 40, 60)
+
+                  val title = label("CLASH BOT")
+                  title.textSize = 24f
+                  root.addView(title)
+
+                  root.addView(
+                      label(
+                          "Coach de Clash Royale:\n" +
+                              "1) Ative o Clash Bot na Acessibilidade (botao abaixo).\n" +
+                              "   Se o Android bloquear: Configuracoes > Apps > Clash Bot > menu de 3 pontos > Permitir configuracoes restritas.\n" +
+                              "2) Abra o Clash Royale. Toque no botao vermelho LIGAR COACH no canto da tela. As dicas aparecem no topo.\n" +
+                              "3) Para conferir a leitura, segure o botao vermelho por 1 segundo: uma foto com marcas vai para a Galeria (pasta ClashBot) e o aviso mostra o elixir e os custos lidos."
+                      )
+                  )
+
+                  status = label("")
+                  root.addView(status)
+
+                  val b1 = Button(this)
+                  b1.text = "1) Abrir Acessibilidade"
+                  b1.setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  root.addView(b1)
+
+                  val b2 = Button(this)
+                  b2.text = "Foto de teste (em 8 segundos)"
+                  b2.setOnClickListener {
+                      save()
+                      val s = BotService.instance
+                      if (s == null) {
+                          Toast.makeText(this, "Ative o Clash Bot na Acessibilidade primeiro", Toast.LENGTH_LONG).show()
+                      } else {
+                          Toast.makeText(this, "Abra o Clash Royale numa partida. Foto em 8s...", Toast.LENGTH_LONG).show()
+                          Handler(Looper.getMainLooper()).postDelayed({ BotService.instance?.calibrate() }, 8000L)
+                      }
+                  }
+                  root.addView(b2)
+
+                  for ((k, _) in Cfg.defaults) {
+                      root.addView(label(Cfg.labels[k] ?: k))
+                      val e = EditText(this)
+                      e.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                      e.setText(Cfg.get(this, k).toString())
+                      edits[k] = e
+                      root.addView(e)
+                  }
+
+                  val b3 = Button(this)
+                  b3.text = "Salvar valores"
+                  b3.setOnClickListener {
+                      save()
+                      Toast.makeText(this, "Salvo", Toast.LENGTH_SHORT).show()
+                  }
+                  root.addView(b3)
+
+                  val sv = ScrollView(this)
+                  sv.addView(root)
+                  setContentView(sv)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  status.text = if (BotService.instance != null) "Status: servico ATIVO" else "Status: servico desligado"
+              }
+
+              private fun save() {
+                  val ed = getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
+                  for ((k, e) in edits) {
+                      val v = e.text.toString().replace(',', '.').toFloatOrNull()
+                      if (v != null) ed.putFloat(k, v)
+                  }
+                  ed.apply()
+              }
+          }
+          CLASHBOT_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml << 'CLASHBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_desc">Permite que o Clash Bot veja a tela e toque nela para jogar sozinho.</string>
+          </resources>
+          CLASHBOT_EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml << 'CLASHBOT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          CLASHBOT_EOF
+          cat > build.gradle.kts << 'CLASHBOT_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          CLASHBOT_EOF
+          cat > settings.gradle.kts << 'CLASHBOT_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ClashBot"
+          include(":app")
+          CLASHBOT_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.9
+
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publicar o APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v3-apk-${{ github.run_number }}
+          name: Clash Coach v3 (${{ github.run_number }})
+          files: app/build/outputs/apk/debug/app-debug.apk
